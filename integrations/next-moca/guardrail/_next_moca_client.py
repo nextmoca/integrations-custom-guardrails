@@ -398,16 +398,22 @@ async def select_instructions(
     if not isinstance(payload, dict) or payload.get("request_id") != request_id:
         return {}
     entries = payload.get("instructions")
-    if not isinstance(entries, list):
-        return {}
-    quarantined: dict[str, str] = {}
-    for entry in entries:
-        if (
+    sent_ids = {record["id"] for record in records}
+    # Exactly one well-formed entry per record sent; anything else applies nothing.
+    if (
+        not isinstance(entries, list)
+        or len(entries) != len(sent_ids)
+        or not all(
             isinstance(entry, dict)
-            and entry.get("security_action") == "quarantine"
             and isinstance(entry.get("record_id"), str)
             and isinstance(entry.get("text"), str)
-            and not (key and key in entry["text"])
-        ):
-            quarantined[entry["record_id"]] = entry["text"]
-    return quarantined
+            for entry in entries
+        )
+        or {entry["record_id"] for entry in entries} != sent_ids
+    ):
+        return {}
+    return {
+        entry["record_id"]: entry["text"]
+        for entry in entries
+        if entry.get("security_action") == "quarantine" and not (key and key in entry["text"])
+    }

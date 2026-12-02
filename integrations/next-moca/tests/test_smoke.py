@@ -969,3 +969,24 @@ def test_instructions_the_service_kept_leave_the_body_unchanged(client: TestClie
     assert route.call_count == 1
     assert out["transformed"] is False
     assert out["result"] == body
+
+
+@respx.mock
+def test_an_incomplete_instructions_block_applies_nothing(client: TestClient) -> None:
+    def partial(request: httpx.Request) -> httpx.Response:
+        sent = json.loads(request.content)
+        return httpx.Response(
+            200,
+            json={
+                "request_id": sent["request_id"],
+                "instructions": [{"record_id": "instruction-0", "text": "kept", "security_action": "quarantine"}],
+            },
+        )
+
+    body = _body()
+    body["messages"][0]["content"] = SYSTEM_WITH_SKILL
+    body["messages"].insert(1, {"role": "developer", "content": "Be brief."})
+    respx.post(FAKE_URL).mock(side_effect=partial)
+    out = _post(client, body)
+    assert out["transformed"] is False
+    assert out["result"] == body
