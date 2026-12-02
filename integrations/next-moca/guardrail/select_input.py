@@ -88,6 +88,88 @@ def tool_slots(messages: list[Any], min_tokens: int) -> list[ToolSlot]:
     return slots
 
 
+Path = list[Union[str, int]]
+
+
+def instruction_records(body: dict[str, Any]) -> list[tuple[Path, dict[str, Any]]]:
+    """System and developer message text and every string "description" under
+    `tools`, as instruction records with the body path each is written back to.
+    Sent whole, never trimmed; a field changes only where the service
+    quarantined a span inside it."""
+    found: list[tuple[Path, str, str]] = []
+    for i, m in enumerate(body.get("messages") or []):
+        if not isinstance(m, dict) or m.get("role") not in ("system", "developer"):
+            continue
+        content = m.get("content")
+        if isinstance(content, str):
+            found.append((["messages", i, "content"], m["role"], content))
+        elif isinstance(content, list):
+            for j, part in enumerate(content):
+                if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str):
+                    found.append((["messages", i, "content", j, "text"], m["role"], part["text"]))
+
+    def walk(path: Path, node: Any) -> None:
+        if isinstance(node, dict):
+            for key in sorted(node):
+                if key == "description" and isinstance(node[key], str):
+                    found.append(([*path, key], "tool", node[key]))
+                else:
+                    walk([*path, key], node[key])
+        elif isinstance(node, list):
+            for index, child in enumerate(node):
+                walk([*path, index], child)
+
+    walk(["tools"], body.get("tools"))
+    records = []
+    for path, source_kind, text in found:
+        if not text.strip():
+            continue
+        source = "openai_chat" + "".join(f"[{p}]" if isinstance(p, int) else f".{p}" for p in path)
+        records.append(
+            (
+                path,
+                {
+                    "id": f"instruction-{len(records)}",
+                    "kind": "instruction",
+                    "source_kind": source_kind,
+                    "source": source,
+                    "text": text,
+                },
+            )
+        )
+    return records
+
+
+def _set_path(root: Any, path: Path, value: str) -> None:
+    node = root
+    for step in path[:-1]:
+        node = node[step]
+    node[path[-1]] = value
+
+
+async def _select_instructions(
+    instructions: list[tuple[Path, dict[str, Any]]], task_prompt: str, settings: nm.Settings, key: str
+) -> dict[str, str]:
+    """The instruction call, inside the same `timeout_ms` deadline as the tool calls."""
+    if not instructions:
+        return {}
+    url = nm.api_base() + nm.ENDPOINT_PATH
+    records = [record for _, record in instructions]
+
+    async def call(client: httpx.AsyncClient) -> dict[str, str]:
+        return await nm.select_instructions(
+            client, url=url, key=key, records=records, task_prompt=task_prompt, settings=settings
+        )
+
+    try:
+        if _shared_client is not None:
+            return await asyncio.wait_for(call(_shared_client), settings.timeout_ms / 1000.0)
+        async with httpx.AsyncClient() as client:
+            return await asyncio.wait_for(call(client), settings.timeout_ms / 1000.0)
+    except asyncio.TimeoutError:
+        return {}
+
+
 def _passthrough(body: dict, settings: Optional[nm.Settings], message: Optional[str] = None) -> Union[
     MutateGuardrailResponse, ValidateGuardrailResponse
 ]:
@@ -150,6 +232,8 @@ async def _select_with(
 
 
 async def _select_all(slots: list[ToolSlot], task_prompt: str, settings: nm.Settings, key: str) -> list[nm.Decision]:
+    if not slots:
+        return []
     if _shared_client is not None:
         return await _select_with(_shared_client, slots, task_prompt, settings, key)
     async with httpx.AsyncClient() as client:
@@ -179,7 +263,8 @@ async def select_input(
             return _passthrough(body, settings)
 
         slots = tool_slots(messages, settings.min_tokens)
-        if not slots:
+        instructions = instruction_records(body)
+        if not slots and not instructions:
             return _passthrough(body, settings)
 
         task_prompt = latest_user_prompt(messages)
@@ -190,7 +275,10 @@ async def select_input(
             log.info("no Next Moca key for this request; passing it through unchanged")
             return _passthrough(body, settings)
 
-        decisions = await _select_all(slots, task_prompt, settings, next_moca_key)
+        decisions, quarantined = await asyncio.gather(
+            _select_all(slots, task_prompt, settings, next_moca_key),
+            _select_instructions(instructions, task_prompt, settings, next_moca_key),
+        )
         for (index, _), d in zip(slots, decisions):
             log.info(
                 "tool_message=%d decision=%s reason=%s outcome=%s selection_id=%s receipt=%s",
@@ -205,13 +293,16 @@ async def select_input(
         if settings.validate_only:
             return ValidateGuardrailResponse(verdict=True, message=_shadow_message(decisions))
 
-        if not any(d.applied for d in decisions):
+        changed = [(path, quarantined[r["id"]]) for path, r in instructions if quarantined.get(r["id"], r["text"]) != r["text"]]
+        if not any(d.applied for d in decisions) and not changed:
             return _passthrough(body, settings)
 
         result = copy.deepcopy(body)
         for (index, _), d in zip(slots, decisions):
             if d.applied:
                 result["messages"][index]["content"] = d.rendered
+        for path, text in changed:
+            _set_path(result, path, text)
         return MutateGuardrailResponse(verdict=True, transformed=True, result=result)
     except Exception as exc:  # noqa: BLE001 - the rail fails open on any error
         log.error("select-input failed open: %s", type(exc).__name__)

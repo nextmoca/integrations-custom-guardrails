@@ -358,3 +358,56 @@ async def select_one(
     decision.selection_id = selection_id
     decision.receipt = receipt_of(payload, key)
     return decision
+
+
+async def select_instructions(
+    client: httpx.AsyncClient,
+    *,
+    url: str,
+    key: str,
+    records: list[dict[str, Any]],
+    task_prompt: str,
+    settings: Settings,
+) -> dict[str, str]:
+    """One call carrying the request's instruction records (system and developer
+    text, tool descriptions). Returns the text the service quarantined, by record
+    id. Never raises: any failure returns {}, so every field is left unchanged."""
+    request_id = new_request_id()
+    body = {
+        "request_id": request_id,
+        "records": records,
+        "task": {"prompt": task_prompt},
+        "budget": {
+            "max_context_tokens": settings.max_context_tokens,
+            "operating_point": settings.operating_point,
+            "mode": "fixed",
+        },
+        "render": False,
+        "return_per_record": False,
+    }
+    try:
+        resp = await client.post(
+            url,
+            json=body,
+            headers={"authorization": f"Bearer {key}", "content-type": "application/json", "user-agent": USER_AGENT},
+            timeout=settings.timeout_ms / 1000.0,
+        )
+        payload = resp.json() if 200 <= resp.status_code < 300 else None
+    except Exception:  # noqa: BLE001 - fail open on any transport error
+        return {}
+    if not isinstance(payload, dict) or payload.get("request_id") != request_id:
+        return {}
+    entries = payload.get("instructions")
+    if not isinstance(entries, list):
+        return {}
+    quarantined: dict[str, str] = {}
+    for entry in entries:
+        if (
+            isinstance(entry, dict)
+            and entry.get("security_action") == "quarantine"
+            and isinstance(entry.get("record_id"), str)
+            and isinstance(entry.get("text"), str)
+            and not (key and key in entry["text"])
+        ):
+            quarantined[entry["record_id"]] = entry["text"]
+    return quarantined
